@@ -925,6 +925,35 @@ function loadAi(){try{return Object.assign({key:"",model:"claude-sonnet-4-6"},JS
 function saveAi(a){try{localStorage.setItem(AKEY,JSON.stringify(a));}catch(e){}}
 const aiOn=a=>!!(a&&a.key);
 
+/* ---------- avviso prima di ogni lettura a pagamento ----------
+   Ogni lettura di foto o PDF con Claude si paga sul conto API di Anthropic (non sull'abbonamento a Claude).
+   Prima di OGNI chiamata compare questo avviso: con «Procedi» parte; con ×, «Annulla», Esc o clic fuori non parte niente.
+   Le funzioni che chiamano l'API (aiFattura, aiExtract) partono solo con il consenso restituito da qui. */
+const STIMA_DOC=[0.01,0.02]; /* euro indicativi per foto o pagina: si controlla il costo vero nella Console di Anthropic */
+const euroIt=v=>v.toFixed(2).replace(".",",")+" €";
+function confermaCosto({cosa,n=1,pdf=false,model=""}){
+  return new Promise(res=>{
+    const prima=document.activeElement;
+    const ovl=document.createElement("div");
+    ovl.className="ovl";ovl.style.zIndex="90";
+    const stima=euroIt(STIMA_DOC[0]*n)+" – "+euroIt(STIMA_DOC[1]*n);
+    const esc=t=>String(t).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+    ovl.innerHTML='<div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="costo-t" aria-describedby="costo-d" style="max-width:480px">'+
+      '<div class="hd"><h2 id="costo-t">💶 Questa lettura è a pagamento</h2><button type="button" class="x" data-esito="no" aria-label="Chiudi: non leggere e non pagare">×</button></div>'+
+      '<div class="bd" id="costo-d"><p style="margin:0 0 10px">Stai per far leggere <b>'+esc(cosa)+'</b> a Claude'+(model?' ('+esc(model)+')':'')+'.</p>'+
+      '<p style="margin:0 0 10px">Si paga sul <b>conto API di Anthropic</b>, non sull\'abbonamento a Claude: circa <b>'+stima+'</b> in tutto'+(pdf?' (un PDF di più pagine costa qualcosa in più)':'')+'.</p>'+
+      '<p class="hint" style="margin:0">Se premi <b>Annulla</b> o la <b>×</b> non parte niente e non paghi nulla. Puoi sempre scrivere i dati a mano.</p></div>'+
+      '<div class="ft"><button type="button" class="btn gh" data-esito="no">Annulla</button><button type="button" class="btn" data-esito="si">Procedi e paga circa '+euroIt(STIMA_DOC[1]*n)+'</button></div></div>';
+    const chiudi=ok=>{document.removeEventListener("keydown",tasti,true);ovl.remove();if(prima&&prima.focus)prima.focus();res(ok?{ok:true,quando:Date.now()}:null);};
+    const tasti=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();chiudi(false);}};
+    ovl.addEventListener("click",e=>{const b=e.target.closest("[data-esito]");if(b)chiudi(b.dataset.esito==="si");else if(e.target===ovl)chiudi(false);});
+    document.addEventListener("keydown",tasti,true);
+    document.body.appendChild(ovl);
+    ovl.querySelector('button[data-esito="no"].btn').focus();
+  });
+}
+const senzaConsenso=consenso=>{if(!consenso||!consenso.ok)throw new Error("lettura non confermata: nessuna chiamata a pagamento");};
+
 /* riduce le foto prima di inviarle: meno dati, piu' veloce, stessa leggibilita' */
 function shrink(file,max=1600){
   return new Promise((res,rej)=>{
@@ -971,7 +1000,8 @@ function numIt(v){
   const n=parseFloat(t);
   return isNaN(n)?"":String(n);
 }
-async function aiFattura(cfg,file){
+async function aiFattura(cfg,file,consenso){
+  senzaConsenso(consenso);
   const prompt=
     "Il documento è una FATTURA emessa da una ditta installatrice.\n"+
     "Estrai:\n"+
@@ -1047,7 +1077,8 @@ function schema(tipo,db){
   };
 }
 
-async function aiExtract(cfg,file,tipo,db){
+async function aiExtract(cfg,file,tipo,db,consenso){
+  senzaConsenso(consenso);
   const sc=schema(tipo,db);
   const prompt=
     "Sei un estrattore di dati per un gestionale di installazioni.\n\n"+sc.testo+"\n\n"+
@@ -2421,9 +2452,12 @@ function PoseForm({p,db,onChange,onClose,onDelete,esiste}){
   const leggiFattura=async(file)=>{
     const cfg=loadAi();
     if(!aiOn(cfg))return;
-    setLeggendo(true);setErrFatt("");
+    setErrFatt("");
+    const consenso=await confermaCosto({cosa:"la fattura «"+file.name+"»",n:1,pdf:file.type==="application/pdf",model:cfg.model});
+    if(!consenso){setErrFatt("Lettura annullata: non hai speso niente. Inserisci l'importo a mano.");return;}
+    setLeggendo(true);
     try{
-      const d=await aiFattura(cfg,file);
+      const d=await aiFattura(cfg,file,consenso);
       const tot=numIt(d&&d.totale);
       if(!tot){setErrFatt("Non sono riuscito a leggere il totale: inseriscilo a mano.");}
       else{
@@ -3787,11 +3821,13 @@ function Importa({db,setDb,flash}){
     if(!aiOn(ai)){setErr("Manca la chiave API: configurala qui sotto.");return;}
     if(!files.length){setErr("Aggiungi almeno una foto o un PDF.");return;}
     setErr("");
+    const consenso=await confermaCosto({cosa:files.length===1?"1 documento":files.length+" documenti",n:files.length,pdf:files.some(x=>x.file.type==="application/pdf"),model:ai.model});
+    if(!consenso){setErr("Lettura annullata: non hai speso niente.");return;}
     const out=[];const problemi=[];
     for(let i=0;i<files.length;i++){
       setBusy("Leggo documento "+(i+1)+" di "+files.length+"…");
       try{
-        const arr=await aiExtract(ai,files[i].file,tipo,db);
+        const arr=await aiExtract(ai,files[i].file,tipo,db,consenso);
         arr.forEach(r=>out.push({...r,_src:files[i].file.name,_dup:dupOf(tipo,r)}));
       }catch(e){
         problemi.push("Documento "+(i+1)+": "+e.message);
