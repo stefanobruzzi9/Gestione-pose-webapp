@@ -270,7 +270,7 @@ code.sql{display:block;background:#F3F6F1;padding:8px 10px;border-radius:6px;mar
 <div id="root"></div>
 <script type="text/babel">
 const {useState,useEffect,useMemo,useRef,useContext}=React;
-const VERSIONE="4 nov 2026 · 28";   // da aggiornare a ogni pubblicazione: si legge in basso nel menu
+const VERSIONE="18 dic 2026 · 29";   // da aggiornare a ogni pubblicazione: si legge in basso nel menu
 const SoloLettura=React.createContext(false);   // true per gli utenti che possono solo proporre modifiche
 
 /* ---------- dati statici ---------- */
@@ -875,6 +875,23 @@ const proposteInAttesa=cfg=>sbReq(cfg,"/rest/v1/proposte?select=id&stato=eq.in_a
 const propostaInvia=(cfg,p)=>sbReq(cfg,"/rest/v1/proposte",{method:"POST",body:p,prefer:"return=minimal"});
 /* solo se ancora in attesa: se un altro dispositivo l'ha già decisa torna una lista vuota */
 const propostaDecidi=(cfg,id,stato,nota)=>sbReq(cfg,"/rest/v1/proposte?id=eq."+encodeURIComponent(id)+"&stato=eq.in_attesa",{method:"PATCH",body:{stato,nota:nota||null},prefer:"return=representation"});
+/* anteprima di installazione: la chiede la funzione Supabase «anteprima-posa», che tiene la
+   chiave di Runway (supabase/functions/anteprima-posa). Torna sempre {stato, messaggio, ...}. */
+async function anteprimaRunway(body){
+  const cfg=cloudCfg(loadCloud());
+  if(!cloudOn(cfg))throw new Error("L'anteprima passa dal cloud: collega prima il database.");
+  const invia=async()=>{
+    try{return await fetch(cfg.url+"/functions/v1/anteprima-posa",{method:"POST",
+      headers:{apikey:cfg.key,Authorization:"Bearer "+await sbToken(cfg),"Content-Type":"application/json"},body:JSON.stringify(body)});}
+    catch(e){if(e.status)throw e;throw new Error("Nessuna connessione con il server: controlla internet.");}
+  };
+  let r=await invia();
+  if(r.status===401){await sbToken(cfg,true);r=await invia();}
+  let j=null;try{j=await r.json();}catch(e){}
+  if(j&&j.stato)return j;
+  if(r.status===404)throw new Error("La funzione «anteprima-posa» non è ancora pubblicata su Supabase (vedi supabase/functions/anteprima-posa/LEGGIMI.md).");
+  throw new Error("Il server ha risposto con un errore ("+r.status+"): riprova.");
+}
 const SQL_UTENTE="insert into public.utenti (id, nome, ruolo)\nselect id, 'Mario Rossi', 'lettura' from auth.users\nwhere lower(email) = lower('mario.rossi@esempio.it')\non conflict (id) do update set nome = excluded.nome, ruolo = excluded.ruolo;";
 
 /* ---------- proposte di modifica: differenze tra due versioni dei dati ---------- */
@@ -1005,7 +1022,8 @@ function loadAi(){try{return Object.assign({key:"",model:"claude-sonnet-4-6"},JS
 function saveAi(a){try{localStorage.setItem(AKEY,JSON.stringify(a));}catch(e){}}
 const aiOn=a=>!!(a&&a.key);
 
-/* riduce le foto prima di inviarle: meno dati, piu' veloce, stessa leggibilita' */
+/* riduce le foto prima di inviarle: meno dati, piu' veloce, stessa leggibilita'.
+   Sfondo bianco sotto le immagini trasparenti (PNG da catalogo), che in JPEG verrebbero nere. */
 function shrink(file,max=1600){
   return new Promise((res,rej)=>{
     const fr=new FileReader();
@@ -1015,8 +1033,9 @@ function shrink(file,max=1600){
         const s=Math.min(1,max/Math.max(img.width,img.height));
         const c=document.createElement("canvas");
         c.width=Math.round(img.width*s);c.height=Math.round(img.height*s);
-        c.getContext("2d").drawImage(img,0,0,c.width,c.height);
-        res({media:"image/jpeg",b64:c.toDataURL("image/jpeg",0.85).split(",")[1]});
+        const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);
+        x.drawImage(img,0,0,c.width,c.height);
+        res({media:"image/jpeg",b64:c.toDataURL("image/jpeg",0.85).split(",")[1],w:c.width,h:c.height});
       };
       img.onerror=()=>rej(new Error("Immagine non leggibile"));
       img.src=fr.result;
@@ -2457,6 +2476,121 @@ function Attachments({files,onAdd,onRemove,label,accept,nota}){
     <div className="hint" style={{marginTop:5}}>{nota||"Salvati in questo dispositivo. Per la copia di sicurezza usa «Backup completo (ZIP)»."}</div></>}
   </div>);
 }
+/* Anteprima di installazione: una foto del punto di posa + una del prodotto, e Runway crea
+   l'immagine del prodotto già installato. Si salva tra gli allegati della pratica.
+   Ogni anteprima consuma crediti Runway: parte solo quando si preme il pulsante e un
+   lavoro fallito non viene mai rifatto da solo. */
+function AnteprimaPosa({foto,prodotto,onSalva}){
+  const ro=useContext(SoloLettura);
+  const [aperta,setAperta]=useState(false);
+  const [sel,setSel]=useState(null);          // {id} di un allegato, oppure {file,url} caricato qui
+  const [prod,setProd]=useState(null);        // {file,url}
+  const [nome,setNome]=useState(prodotto||"");
+  const [dove,setDove]=useState("");
+  const [urls,setUrls]=useState({});
+  const [stato,setStato]=useState("");        // "", "lavoro", "pronto", "in_corso", "errore"
+  const [msg,setMsg]=useState("");
+  const [img,setImg]=useState("");
+  const [taskId,setTaskId]=useState("");
+  const [salvata,setSalvata]=useState(false);
+  const vivo=useRef(true);
+  useEffect(()=>()=>{vivo.current=false;},[]);
+  useEffect(()=>{if(!sel&&foto.length===1)setSel({id:foto[0].id});},[foto]);
+  useEffect(()=>{
+    if(!aperta)return;
+    let alive=true;
+    (async()=>{const made={};for(const x of foto){if(!urls[x.id]){try{const b=await fileGet(x.id);if(b)made[x.id]=URL.createObjectURL(b);}catch(e){}}}
+      if(alive&&Object.keys(made).length)setUrls(u=>({...u,...made}));})();
+    return()=>{alive=false;};
+  },[aperta,foto]);
+  if(ro)return null;
+  const lavora=stato==="lavoro";
+  const esito=j=>{
+    if(!vivo.current)return;
+    setTaskId(j.stato==="fallito"?"":(j.taskId||""));
+    if(j.stato==="pronto"){setImg(j.immagine);setStato("pronto");setMsg("");setSalvata(false);}
+    else if(j.stato==="in_corso"){setStato("in_corso");setMsg(j.messaggio||"Runway sta ancora lavorando: riprova tra poco.");}
+    else{setStato("errore");setMsg(j.messaggio||"Anteprima non riuscita.");}
+  };
+  const guasto=e=>{if(vivo.current){setStato("errore");setMsg(e.message||String(e));}};
+  const crea=async()=>{
+    if(!sel||!prod||lavora)return;
+    setStato("lavoro");setMsg("");setTaskId("");
+    try{
+      const blob=sel.file||await fileGet(sel.id);
+      if(!blob)throw new Error("La foto del cantiere non è più su questo dispositivo: scegline un'altra.");
+      const c=await shrink(blob),p=await shrink(prod.file);
+      esito(await anteprimaRunway({cantiere:"data:"+c.media+";base64,"+c.b64,prodotto:"data:"+p.media+";base64,"+p.b64,
+        larghezza:c.w,altezza:c.h,nomeProdotto:nome,posizione:dove}));
+    }catch(e){guasto(e);}
+  };
+  const controlla=async()=>{
+    if(!taskId||lavora)return;
+    setStato("lavoro");setMsg("");
+    try{esito(await anteprimaRunway({taskId}));}catch(e){guasto(e);}
+  };
+  const salva=async()=>{
+    try{
+      const b=await (await fetch(img)).blob();
+      const ext=(b.type||"image/png").split("/")[1].replace("jpeg","jpg");
+      await onSalva(new File([b],"anteprima-installazione-"+today()+"."+ext,{type:b.type||"image/png"}));
+      setSalvata(true);
+    }catch(e){alert("Impossibile salvare l'anteprima (memoria piena?).");}
+  };
+  const scelto={outline:"3px solid var(--brand)",outlineOffset:-3};
+  if(!aperta)return(<div className="fld full">
+    <div><button type="button" className="btn gh sm" onClick={()=>setAperta(true)}>✨ Anteprima installazione</button></div>
+    <div className="hint">Una foto del punto di posa e una del prodotto: Runway mostra il prodotto già installato, da far vedere al cliente.</div>
+  </div>);
+  return(<div className="fld full" style={{border:"1px solid var(--line)",borderRadius:12,padding:"12px 14px",background:"#FBFCFA"}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+      <b style={{fontSize:13.5}}>✨ Anteprima installazione</b>
+      <button type="button" className="btn link" disabled={lavora} onClick={()=>setAperta(false)}>Chiudi</button>
+    </div>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(300px,100%),1fr))",gap:14}}>
+      <div className="fld">
+        <label>1 · Foto del punto di posa</label>
+        {(foto.length>0||(sel&&sel.file))&&<div className="thumbrow" style={{marginTop:0}}>
+          {foto.map(x=>(<div key={x.id} className="th" title={x.name} style={{cursor:"pointer",...(sel&&sel.id===x.id?scelto:{})}} onClick={()=>!lavora&&setSel({id:x.id})}>
+            {urls[x.id]?<img src={urls[x.id]} alt=""/>:<div className="pdfbox">🖼️</div>}<div className="nm">{x.name}</div></div>))}
+          {sel&&sel.file&&<div className="th" style={scelto}><img src={sel.url} alt=""/><div className="nm">{sel.file.name}</div></div>}
+        </div>}
+        <div><label className="btn gh sm" style={{cursor:"pointer",display:"inline-flex"}}>📷 Scatta o carica
+          <input type="file" accept="image/*" capture="environment" style={{display:"none"}} disabled={lavora}
+            onChange={e=>{const fl=e.target.files[0];e.target.value="";if(fl)setSel({file:fl,url:URL.createObjectURL(fl)});}}/></label></div>
+        <span className="hint">{foto.length?"Oppure tocca una foto già allegata. ":""}La parete o la stanza dove andrà il prodotto.</span>
+      </div>
+      <div className="fld">
+        <label>2 · Foto del prodotto</label>
+        {prod&&<div className="thumbrow" style={{marginTop:0}}><div className="th" style={scelto}><img src={prod.url} alt=""/><div className="nm">{prod.file.name}</div></div></div>}
+        <div><label className="btn gh sm" style={{cursor:"pointer",display:"inline-flex"}}>{prod?"Cambia foto":"+ Carica foto"}
+          <input type="file" accept="image/*" style={{display:"none"}} disabled={lavora}
+            onChange={e=>{const fl=e.target.files[0];e.target.value="";if(fl)setProd({file:fl,url:URL.createObjectURL(fl)});}}/></label></div>
+        <span className="hint">Foto o immagine da catalogo, meglio su sfondo semplice.</span>
+      </div>
+      <div className="fld"><label>Prodotto</label>
+        <input value={nome} onChange={e=>setNome(e.target.value)} maxLength={120} placeholder="es. Mono 9000"/></div>
+      <div className="fld"><label>Dove va installato</label>
+        <textarea rows={2} value={dove} onChange={e=>setDove(e.target.value)} maxLength={500} placeholder="es. unità interna sopra la porta, a 2,2 m da terra"/></div>
+    </div>
+    <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+      <button type="button" className="btn" disabled={!sel||!prod||lavora} style={{opacity:!sel||!prod?.5:1}} onClick={crea}>
+        {lavora?"Runway sta lavorando…":img?"Crea un'altra versione":"Crea anteprima"}</button>
+      {(stato==="in_corso"||(stato==="errore"&&taskId))&&<button type="button" className="btn gh" onClick={controlla}>Controlla di nuovo</button>}
+      <span className="hint">{lavora?"Di solito basta meno di un minuto: non chiudere la scheda.":"Ogni anteprima consuma crediti Runway. Le due foto vanno a Runway solo per creare l'immagine."}</span>
+    </div>
+    {stato==="in_corso"&&<div className="avviso" style={{marginBottom:0}}>{msg}</div>}
+    {stato==="errore"&&<div className="accerr">{msg}</div>}
+    {img&&<div>
+      <img src={img} alt="Anteprima di installazione" style={{display:"block",maxWidth:"100%",maxHeight:480,borderRadius:10,border:"1px solid var(--line)",cursor:"pointer"}} onClick={()=>{const w=window.open();if(w)w.document.write('<img src="'+img+'" style="max-width:100%">');}}/>
+      <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginTop:8}}>
+        {salvata?<span className="hint" style={{color:"var(--brand-dk)",fontWeight:600}}>✓ Aggiunta agli allegati: ricordati di premere «Salva» sulla pratica.</span>
+          :<button type="button" className="btn acc sm" onClick={salva}>Salva negli allegati</button>}
+      </div>
+      <div className="hint" style={{marginTop:6}}>Immagine indicativa creata con l'intelligenza artificiale: misure e dettagli possono essere diversi dall'installazione reale.</div>
+    </div>}
+  </div>);
+}
 function DateField({value,onChange}){
   const ref=useRef();
   return(<div style={{display:"flex",gap:6,alignItems:"center"}}>
@@ -3094,6 +3228,9 @@ function PoseForm({p,db,onChange,onClose,onDelete,esiste}){
             onAdd={async(fs)=>{const metas=[];for(const file of fs){const id=uid();try{await filePut(id,file);metas.push({id,name:file.name,type:file.type,size:file.size});}catch(e){alert("Impossibile salvare «"+file.name+"» (memoria piena?).");}}if(metas.length)set("files",[...(f.files||[]),...metas]);}}
             onRemove={async(fx)=>{if(!confirm("Rimuovere «"+fx.name+"»?"))return;set("files",(f.files||[]).filter(x=>x.id!==fx.id));}}/>
         </div>
+        <AnteprimaPosa foto={(f.files||[]).filter(x=>(x.type||"").startsWith("image"))}
+          prodotto={[f.clima1,f.clima2,f.clima3,f.clima4,f.termico].filter(Boolean)[0]||""}
+          onSalva={async file=>{const id=uid();await filePut(id,file);set("files",[...(f.files||[]),{id,name:file.name,type:file.type,size:file.size}]);}}/>
         <div className="fld"><label>Extra materiali € (usati in più su questo cantiere)</label><input type="number" value={f.extraMateriali||""} onChange={e=>set("extraMateriali",e.target.value)} placeholder="0"/>
           {c.margine.prezzoNoto&&<span className="hint">Forbice di vendita: prezzo codice <b>{eur(c.margine.prezzoCodice)}</b> — listino <b>{eur(c.margine.prezzoListino)}</b> (superabile). Riferita al solo prodotto, senza extra né omaggio.{c.margine.listinoVendita&&<> Prezzi del <b>{testoListino(c.margine.listinoVendita)}</b>: è quello in vigore il giorno della vendita.</>}</span>}
         </div>
